@@ -106,6 +106,27 @@ cooldown_allows() {
   echo "allow"
 }
 
+# is_ruleset_blocked <merge-output>
+#   Emit "yes" when the captured output of the merge PUT indicates the PR is
+#   BLOCKED by a repository rule (a permanent condition that only a human can
+#   clear), else "no" (everything else -- 409 head-moved, 403, 5xx, network --
+#   is TRANSIENT). Matched signals, in priority order:
+#     * "HTTP 405"                        -- GitHub returns 405 on ruleset-blocked merges
+#     * "Repository rule violations found" -- the 405 error body's headline
+#     * "Waiting on required approvals"    -- the ruleset's reason line
+#   Three independent signals because any one of them is positive proof of a
+#   ruleset block; a bare 405 from a non-ruleset path is treated as blocked
+#   fail-safe (a wrong continue is cheaper than a wrong red run).
+is_ruleset_blocked() {
+  local out="$1"
+  case "$out" in
+    *"HTTP 405"*|*"Repository rule violations found"*|*"Waiting on required approvals"*)
+      echo "yes"
+      ;;
+    *) echo "no" ;;
+  esac
+}
+
 # pr_age_minutes <created_at> <now_epoch>
 #   Whole minutes between <created_at> (GitHub's ISO-8601 UTC timestamp,
 #   e.g. 2020-01-01T00:00:00Z) and <now_epoch>. A timestamp that cannot be

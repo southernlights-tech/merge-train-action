@@ -55,7 +55,23 @@ jobs:
 | `min-failed-runs` | `2` | Failed Actions runs required on the head branch before quarantining. |
 | `ci-failed-label` | `ci-failed` | Label applied to PRs quarantined for failing checks. |
 | `upgrade-review-label` | `needs-upgrade-review` | Label applied to major GitHub Actions bumps withheld for human review. |
+| `blocked-mention` | (empty) | Mention appended to the blocked-PR comment (e.g. a team handle). |
 | `dry-run` | `false` | When true, log decisions without approving, commenting, labelling or merging. |
+
+## Failure semantics
+
+Merge failures are classified:
+
+- **Blocked** (HTTP 405, `Repository rule violations found`, `Waiting on
+  required approvals`): the train posts one deduped comment on the PR
+  explaining the ruleset block, then **continues to the next PR** so
+  younger PRs still merge (a blocked attempt does not consume
+  `max-merges-per-run`). If any PR was blocked, the run ends **red**
+  (`::error::` annotation, exit 1). The train still retries the PR every
+  cycle; set `blocked-mention` to notify a team in the comment.
+- **Transient** (409 head-moved, 403, 5xx, network): the current
+  behaviour — a `::warning::` block, the cycle stops, and the run stays
+  **green** (exit 0); the next cycle retries.
 
 ## Why a composite action
 
