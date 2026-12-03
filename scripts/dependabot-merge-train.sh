@@ -24,10 +24,26 @@
 #                         repos/.../pulls/<N>/merge) -- the SHA parameter
 #                         makes the merge fail-closed on a stale head
 #                         rather than racing the train onto a moved base.
-#                         Any failure (409 head-moved, 405, 5xx, network)
-#                         is logged as a warning block and the loop ends
-#                         for this cycle; the run stays GREEN (exit 0) and
-#                         the next cycle retries.
+#                         Merge failures are CLASSIFIED:
+#                           * BLOCKED (output matches HTTP 405, or
+#                             "Repository rule violations found", or
+#                             "Waiting on required approvals" -- a
+#                             repository rule requires approval from a
+#                             required reviewing team): post ONE deduped
+#                             PR comment (marker
+#                             <!-- merge-train:blocked -->; the comment is
+#                             never re-posted once the marker is present),
+#                             count the block, and CONTINUE to the next PR
+#                             so younger PRs still merge (a blocked attempt
+#                             does not consume MAX_MERGES_PER_RUN). At end
+#                             of run, any blocked PR turns the run RED
+#                             (::error:: annotation + exit 1) so the
+#                             head-of-line block is visible. The train
+#                             still retries the PR every cycle.
+#                           * TRANSIENT (409 head-moved, 403, 5xx,
+#                             network): logged as a warning block and the
+#                             loop ends for this cycle; the run stays
+#                             GREEN (exit 0) and the next cycle retries.
 #
 # FAILED path (after gate):
 #   * post diagnostic comment with failing-check list (one per check,
@@ -53,6 +69,8 @@
 #   MAX_MERGES_PER_RUN (default 1), FAIL_COOLDOWN_MINUTES (default 120),
 #   MIN_FAILED_RUNS (default 2), CI_FAILED_LABEL (default ci-failed),
 #   UPGRADE_REVIEW_LABEL (default needs-upgrade-review),
+#   BLOCKED_MENTION (default empty) -- mention appended to the
+#     blocked-PR comment (e.g. a team handle); empty = no mention line,
 #   DRY_RUN (true|1) -- when set, every mutating gh call is replaced with
 #     a [DRY_RUN] would: log line and returns 0; reads still run.
 set -euo pipefail
@@ -67,6 +85,7 @@ MIN_FAILED_RUNS="${MIN_FAILED_RUNS:-2}"
 CI_FAILED_LABEL="${CI_FAILED_LABEL:-ci-failed}"
 UPGRADE_REVIEW_LABEL="${UPGRADE_REVIEW_LABEL:-needs-upgrade-review}"
 REPO="${REPO:?REPO must be set, e.g. owner/name}"
+BLOCKED_MENTION="${BLOCKED_MENTION:-}"
 
 DRY_RUN="${DRY_RUN:-}"
 if [[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]]; then
@@ -167,6 +186,10 @@ echo "Found $PR_COUNT open Dependabot PR(s)."
 echo "::endgroup::"
 
 MERGES_DONE=0
+BLOCKED_COUNT=0
+# HTML comment marker embedded in the blocked-PR comment; used to dedup so
+# the same PR never receives more than one blocked comment.
+BLOCKED_MARKER="<!-- merge-train:blocked -->"
 
 for ((i = 0; i < PR_COUNT; i++)); do
   # Cap is checked at the top of every iteration BEFORE doing any work,
@@ -410,6 +433,47 @@ EOF
             -f sha="$HEAD_OID" \
             -f commit_title="$COMMIT_TITLE" \
             -f commit_message="$COMMIT_MESSAGE" 2>&1)"; then
+        # ----- Classify the merge failure --------------------------------
+        if [[ "$(is_ruleset_blocked "$MERGE_OUT")" == "yes" ]]; then
+          # BLOCKED: a repository rule requires approval from a required
+          # reviewing team. Only a human can clear this, so retrying does
+          # not help -- but younger PRs behind this one can still merge.
+          # Post ONE deduped comment, count the block, continue the queue;
+          # the run turns RED at the end of the script.
+          echo "PR #$NUMBER is blocked by a repository rule (required review); deferring and continuing the queue."
+          # Dedup guard: post the comment only if the marker is not yet on
+          # the PR. A failed comment fetch is treated as "marker present"
+          # so a transport error can never cause comment spam (skip, not
+          # post, is the safe direction -- the ::error:: at the end of the
+          # run still reports the block).
+          if ! COMMENT_BLOB="$(gh pr view "$NUMBER" --repo "$REPO" \
+                 --json comments \
+                 --jq '[.comments[].body] | join("\n")' 2>/dev/null)"; then
+            COMMENT_BLOB="$BLOCKED_MARKER"
+          fi
+          if [[ "$COMMENT_BLOB" != *"$BLOCKED_MARKER"* ]]; then
+            BLOCKED_NOTE="$(printf '%s\n\n%s\n\n%s' \
+              "$BLOCKED_MARKER" \
+              'The Dependabot merge train deferred this PR: GitHub rejected the merge (HTTP 405) because a repository rule requires approval from a required reviewing team.' \
+              'The train will retry this PR on every cycle. Once the required team (or a maintainer) approves it, the train will merge it automatically.')"
+            if [[ -n "$BLOCKED_MENTION" ]]; then
+              BLOCKED_NOTE="$(printf '%s\n\n%s' "$BLOCKED_NOTE" \
+                "Notification: $BLOCKED_MENTION")"
+            fi
+            # --body receives the WHOLE heredoc-built string as ONE single
+            # quoted argument (same single-quoted-arg invariant as the
+            # other --body sites above).
+            if ! mutating "post blocked-required-review comment on #${NUMBER}" \
+                 gh pr comment "$NUMBER" --repo "$REPO" --body "$BLOCKED_NOTE"; then
+              echo "::warning::failed to post blocked comment on #$NUMBER; next cycle will retry"
+            fi
+          fi
+          BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+          record_summary "$NUMBER" "$TITLE" "blocked-required-review" \
+            "HTTP 405 ruleset; awaiting required review (comment posted)"
+          echo "::endgroup::"
+          continue
+        fi
         echo "::warning::merge failed for #$NUMBER (sha=$HEAD_OID); ending this cycle, next cycle will retry"
         echo "WARNING: decision=merge pr=$NUMBER sha=$HEAD_OID" >&2
         echo "WARNING: gh output: $MERGE_OUT" >&2
@@ -438,5 +502,13 @@ EOF
 done
 
 echo
-echo "Merge train finished. Merged ${MERGES_DONE}/${MAX_MERGES_PER_RUN} PR(s)."
+SUMMARY_LINE="Merge train finished. Merged ${MERGES_DONE}/${MAX_MERGES_PER_RUN} PR(s)."
+if (( BLOCKED_COUNT > 0 )); then
+  SUMMARY_LINE="$SUMMARY_LINE $BLOCKED_COUNT PR(s) blocked awaiting required review."
+fi
+echo "$SUMMARY_LINE"
+if (( BLOCKED_COUNT > 0 )); then
+  echo "::error::Merge train: $BLOCKED_COUNT PR(s) blocked by repository rules (required review); the queue was still processed and the run is red."
+  exit 1
+fi
 exit 0

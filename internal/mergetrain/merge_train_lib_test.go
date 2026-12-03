@@ -62,6 +62,54 @@ func runLib(t *testing.T, fn string, args []string, extraEnv map[string]string) 
 	return strings.TrimRight(string(out), " \t\n"), err
 }
 
+// ----- is_ruleset_blocked -------------------------------------------------
+
+// is_ruleset_blocked must return "yes" only for outputs carrying a
+// positive proof of a ruleset block (HTTP 405, "Repository rule violations
+// found", "Waiting on required approvals"), and "no" for every transient
+// failure shape (409 head-moved, 403, 5xx, network noise).
+func TestIsRulesetBlocked(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"http405-ruleset-message",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nWaiting on required approvals from 1 team.",
+			"yes"},
+		{"http405-alone",
+			"HTTP 405: (status 405)",
+			"yes"},
+		{"ruleset-headline-alone",
+			"gh: Repository rule violations found for refs/heads/main",
+			"yes"},
+		{"waiting-on-required-approvals-alone",
+			"error: Waiting on required approvals from 1 team.",
+			"yes"},
+		{"409-head-moved",
+			"Head SHA was not passed to the API. (status 409)",
+			"no"},
+		{"403-forbidden",
+			"HTTP 403: Resource not accessible by integration (status 403)",
+			"no"},
+		{"5xx-server-error",
+			"HTTP 502: Bad Gateway (status 502)",
+			"no"},
+		{"network-garbage",
+			"Post \"https://api.github.com/repos/acme/widgets\": dial tcp: connection refused",
+			"no"},
+		{"empty-output", "", "no"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := runLib(t, "is_ruleset_blocked", []string{c.in}, nil)
+			if got != c.want {
+				t.Errorf("is_ruleset_blocked(%q)=%q want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
 // ----- classify_check_runs ----------------------------------------------
 
 func TestClassifyCheckRunsGreen(t *testing.T) {

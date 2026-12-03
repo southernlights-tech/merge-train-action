@@ -404,6 +404,133 @@ func TestE2EMergeFailureStopsTrain(t *testing.T) {
 	}
 }
 
+// A merge failure matching the BLOCKED classification (HTTP 405 repository
+// ruleset, "Repository rule violations found", "Waiting on required
+// approvals") must:
+//   * post exactly ONE deduped comment on the blocked PR (marker
+//     <!-- merge-train:blocked -->),
+//   * CONTINUE the queue so the younger PR still merges (head-of-line fix),
+//   * exit 1 (red run) with a ::error:: annotation,
+//   * never re-post the comment when the marker is already present.
+// The transient 409 shape is pinned separately in TestE2EMergeFails409.
+func TestE2EBlockedPRContinuesQueue(t *testing.T) {
+	blockedStderr := "HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nWaiting on required approvals from 1 team."
+	baseResponses := func(commentsFixture string) string {
+		return `{
+      "pr list --repo": [
+        {"number":1,"title":"dep: bump foo","headRefName":"dependabot/foo","headRefOid":"aaa111","createdAt":"2020-01-01T00:00:00Z","labels":[],"isDraft":false},
+        {"number":2,"title":"dep: bump bar","headRefName":"dependabot/bar","headRefOid":"bbb222","createdAt":"2020-01-02T00:00:00Z","labels":[],"isDraft":false}
+      ],
+      "mergeable,mergeStateStatus": {"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":""},
+      "--paginate": {"check_runs":[{"status":"completed","conclusion":"success"}]},
+      "--json comments": ` + commentsFixture + `,
+      "pulls/1/merge": {"exit":1,"stderr":` + escapeJSON(blockedStderr) + `,"stdout":""},
+      "pulls/2/merge": {"merged":true,"sha":"bbb222"}
+    }`
+	}
+
+	// Helper: count `gh pr comment <n>` calls (exact "comment" token plus
+	// the PR number token, mirroring the token matching in
+	// TestE2EConflictedRebase).
+	countCommentCalls := func(calls []ghCall, number string) int {
+		n := 0
+		for _, c := range calls {
+			if argvHasToken(c.Argv, "comment") && argvHasToken(c.Argv, number) {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Helper: extract the --body of the first `gh pr comment` call.
+	firstCommentBody := func(calls []ghCall, number string) string {
+		for _, c := range calls {
+			if !argvHasToken(c.Argv, "comment") || !argvHasToken(c.Argv, number) {
+				continue
+			}
+			for i, a := range c.Argv {
+				if a == "--body" && i+1 < len(c.Argv) {
+					return c.Argv[i+1]
+				}
+			}
+		}
+		return ""
+	}
+
+	t.Run("blocked head posts comment, queue continues, run is red", func(t *testing.T) {
+		s := newE2E(t, baseResponses(`{"comments":[]}`))
+		_, rc, out := s.run("BLOCKED_MENTION=@acme/platform")
+		if rc != 1 {
+			t.Fatalf("script exit=%d want 1 (blocked PR turns the run red); output:\n%s", rc, out)
+		}
+
+		calls := readGhLog(t, s.logPath)
+
+		// Head-of-line fix: PR #2 must have been attempted and merged
+		// even though PR #1 (older, FIFO first) failed.
+		if c := findFirstCall(calls, "PUT", "pulls/2/merge"); c == nil {
+			t.Fatalf("younger PR #2 was not merged; the train must continue past a blocked head; log:\n%s", dumpCalls(calls))
+		}
+
+		// Exactly one comment on the blocked PR, containing the marker,
+		// the 405 explanation, and the BLOCKED_MENTION.
+		if got := countCommentCalls(calls, "1"); got != 1 {
+			t.Fatalf("blocked PR #1 must receive exactly one comment, got %d\nlog:\n%s", got, dumpCalls(calls))
+		}
+		body := firstCommentBody(calls, "1")
+		for _, n := range []string{
+			"<!-- merge-train:blocked -->",
+			"HTTP 405",
+			"required reviewing team",
+			"retry this PR",
+			"Notification: @acme/platform",
+		} {
+			if !strings.Contains(body, n) {
+				t.Errorf("blocked comment body missing %q; body=%q", n, body)
+			}
+		}
+
+		// Red-run evidence: ::error:: annotation + blocked summary.
+		for _, n := range []string{"::error::", "1 PR(s) blocked awaiting required review"} {
+			if !strings.Contains(out, n) {
+				t.Errorf("output missing %q\n---\n%s\n---", n, out)
+			}
+		}
+	})
+
+	t.Run("marker already present: comment is not re-posted (dedup)", func(t *testing.T) {
+		// The comments fixture already carries the marker, so the dedup
+		// check must suppress the post -- the PR still counts as blocked
+		// and the run stays red.
+		s := newE2E(t, baseResponses(`{"comments":[{"body":"prior run\n\n<!-- merge-train:blocked -->\n"}]}`))
+		_, rc, out := s.run()
+		if rc != 1 {
+			t.Fatalf("script exit=%d want 1 (blocked PR turns the run red); output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countCommentCalls(calls, "1"); got != 0 {
+			t.Fatalf("marker present but %d comment call(s) were made; dedup must skip posting\nlog:\n%s", got, dumpCalls(calls))
+		}
+		// The queue still continued past the blocked head.
+		if c := findFirstCall(calls, "PUT", "pulls/2/merge"); c == nil {
+			t.Fatalf("younger PR #2 was not merged; log:\n%s", dumpCalls(calls))
+		}
+		if !strings.Contains(out, "::error::") {
+			t.Errorf("output missing ::error:: annotation\n---\n%s\n---", out)
+		}
+	})
+}
+
+// escapeJSON marshals s as a JSON string literal for embedding in the
+// responses map fixtures of TestE2EBlockedPRContinuesQueue.
+func escapeJSON(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
 // DRY_RUN=true replaces every mutating gh call with a [DRY_RUN] would
 // log line and returns 0. The log must contain NO merge PUT and NO
 // review POST -- both are the load-bearing side-effects of the GREEN

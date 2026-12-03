@@ -30,6 +30,10 @@ inputs:
     description: "Label applied to major GitHub Actions bumps withheld for human review."
     required: false
     default: "needs-upgrade-review"
+  blocked-mention:
+    description: "Mention appended to the blocked-PR comment (e.g. a team handle)."
+    required: false
+    default: ""
   dry-run:
     description: "When true, log decisions without approving, commenting, labelling or merging."
     required: false
@@ -47,5 +51,6 @@ runs:
         MIN_FAILED_RUNS: ${{ inputs.min-failed-runs }}
         CI_FAILED_LABEL: ${{ inputs.ci-failed-label }}
         UPGRADE_REVIEW_LABEL: ${{ inputs.upgrade-review-label }}
+        BLOCKED_MENTION: ${{ inputs.blocked-mention }}
         DRY_RUN: ${{ inputs.dry-run }}
       run: bash "${{ github.action_path }}/scripts/dependabot-merge-train.sh"
