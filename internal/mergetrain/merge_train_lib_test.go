@@ -64,18 +64,27 @@ func runLib(t *testing.T, fn string, args []string, extraEnv map[string]string) 
 
 // ----- is_ruleset_blocked -------------------------------------------------
 
-// is_ruleset_blocked must return "yes" only for outputs carrying a
-// positive proof of a ruleset block (HTTP 405, "Repository rule violations
-// found", "Waiting on required approvals"), and "no" for every transient
-// failure shape (409 head-moved, 403, 5xx, network noise).
+// is_ruleset_blocked must return "yes" only for APPROVAL-shaped ruleset
+// rejections (required reviews / approvals) or UNKNOWN 405 shapes (the
+// conservative default), and "no" for every known-TRANSIENT ruleset
+// rejection (behind base, pending required status checks, unresolved
+// threads) as well as every transient non-ruleset failure shape (409
+// head-moved, 403, 5xx, network noise). The caller pairs it with
+// is_transient_ruleset_block to turn the "no" into a skip.
 func TestIsRulesetBlocked(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
 		want string
 	}{
-		{"http405-ruleset-message",
+		{"http405-required-approvals",
 			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nWaiting on required approvals from 1 team.",
+			"yes"},
+		{"http405-approving-review-required",
+			"HTTP 405: (status 405)\nRepository rule violations found\n\nAt least 1 approving review is required by reviewers.",
+			"yes"},
+		{"http405-review-is-required",
+			"HTTP 405: (status 405)\nRepository rule violations found\n\nreview is required from a code owner.",
 			"yes"},
 		{"http405-alone",
 			"HTTP 405: (status 405)",
@@ -86,6 +95,29 @@ func TestIsRulesetBlocked(t *testing.T) {
 		{"waiting-on-required-approvals-alone",
 			"error: Waiting on required approvals from 1 team.",
 			"yes"},
+		{"unknown-required-approval-wording",
+			"HTTP 405: (status 405)\nRepository rule violations found\n\nmissing required approval from the security team.",
+			"yes"},
+		// MIXED body: approval text AND transient text in the same 405
+		// payload. The approval arm must win via its early-return BEFORE the
+		// is_transient_ruleset_block delegation (red, not skip). This subtest
+		// pins the approval-first ordering invariant against the F2
+		// delegation refactor: if the delegation ever moved above the
+		// approval arm, this case would silently regress to "no".
+		{"http405-mixed-approval-and-transient",
+			"HTTP 405: Merge failed.\nRepository rule violations found\n\n- Waiting on required approvals from 1 team.\n- the branch is not up to date with the base branch.",
+			"yes"},
+		// Known-TRANSIENT ruleset shapes -> no (caller skips instead).
+		{"http405-behind-base",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nthe branch is not up to date with the base branch.",
+			"no"},
+		{"http405-expected-status-checks",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nRequired status checks have not finished or failed.",
+			"no"},
+		{"http405-unresolved-thread",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nall conversations must be resolved.",
+			"no"},
+		// Non-ruleset transient shapes -> no (unchanged).
 		{"409-head-moved",
 			"Head SHA was not passed to the API. (status 409)",
 			"no"},
@@ -105,6 +137,61 @@ func TestIsRulesetBlocked(t *testing.T) {
 			got, _ := runLib(t, "is_ruleset_blocked", []string{c.in}, nil)
 			if got != c.want {
 				t.Errorf("is_ruleset_blocked(%q)=%q want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// ----- is_transient_ruleset_block ----------------------------------------
+
+// is_transient_ruleset_block must recognise every known-TRANSIENT ruleset
+// rejection shape (behind base, expected/pending required status checks,
+// unresolved threads) and nothing else -- approval-shaped blocks are red,
+// unknown 405 bodies are red, non-405 failures stay with the existing
+// merge-failed handling.
+func TestIsTransientRulesetBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"branch-behind-base",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nthe branch is not up to date with the base branch.",
+			"yes"},
+		{"branch-is-behind",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nRuleset: strict\n\nthe branch is behind the base branch.",
+			"yes"},
+		{"expected-status-checks-not-up-to-date",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nRequired status checks have not finished or failed.",
+			"yes"},
+		{"pending-status-checks",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\npending status checks: ci/build.",
+			"yes"},
+		{"unresolved-conversation-threads",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nall conversations must be resolved.",
+			"yes"},
+		{"required-approvals-is-not-transient",
+			"HTTP 405: Merge conflict (status 405)\nRepository rule violations found\n\nWaiting on required approvals from 1 team.",
+			"no"},
+		{"unknown-405-body-is-not-transient",
+			"HTTP 405: (status 405)\nRepository rule violations found\n\nsomething brand new.",
+			"no"},
+		{"409-head-moved",
+			"Head SHA was not passed to the API. (status 409)",
+			"no"},
+		{"403-forbidden",
+			"HTTP 403: Resource not accessible by integration (status 403)",
+			"no"},
+		{"5xx-server-error",
+			"HTTP 502: Bad Gateway (status 502)",
+			"no"},
+		{"empty-output", "", "no"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := runLib(t, "is_transient_ruleset_block", []string{c.in}, nil)
+			if got != c.want {
+				t.Errorf("is_transient_ruleset_block(%q)=%q want %q", c.in, got, c.want)
 			}
 		})
 	}

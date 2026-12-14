@@ -108,19 +108,66 @@ cooldown_allows() {
 
 # is_ruleset_blocked <merge-output>
 #   Emit "yes" when the captured output of the merge PUT indicates the PR is
-#   BLOCKED by a repository rule (a permanent condition that only a human can
-#   clear), else "no" (everything else -- 409 head-moved, 403, 5xx, network --
-#   is TRANSIENT). Matched signals, in priority order:
-#     * "HTTP 405"                        -- GitHub returns 405 on ruleset-blocked merges
-#     * "Repository rule violations found" -- the 405 error body's headline
-#     * "Waiting on required approvals"    -- the ruleset's reason line
-#   Three independent signals because any one of them is positive proof of a
-#   ruleset block; a bare 405 from a non-ruleset path is treated as blocked
-#   fail-safe (a wrong continue is cheaper than a wrong red run).
+#   BLOCKED by a repository rule in a way only a human can clear, else "no".
+#   The generic 405 headline ("Repository rule violations found") covers
+#   several conditions, so the classification is SHAPED:
+#     1. APPROVAL-shaped text (required reviews / approvals)  -> yes  (red)
+#     2. TRANSIENT ruleset text (behind base, pending required
+#        status checks, unresolved conversations)             -> no   (caller
+#        must consult is_transient_ruleset_block and SKIP instead)
+#     3. any other HTTP 405 / ruleset headline                -> yes  (red,
+#        unknown shape -- conservative, unchanged from prior behaviour)
+#     4. everything else (409 head-moved, 403, 5xx, network)  -> no
+#   APPROVAL-shaped signals, any one of which is positive proof:
+#     * "Waiting on required approvals" / "approving review is required"
+#     * "At least 1 approving review" / "review is required"
+#     * "required approval" / "required approvals"
+#     (a single substring covers the plural/longer variants, so only the
+#     most general arm of each is listed -- case globs are substring
+#     matches, e.g. "approving review" also matches "approving reviews")
+#   The TRANSIENT shapes are delegated to is_transient_ruleset_block so
+#   both classifiers can never drift apart: one body of known-phrases.
+#   The UNKNOWN-405 fail-safe stays: a wrong continue is cheaper than a
+#   wrong red run being inverted -- an unrecognised ruleset rejection is
+#   treated as blocked so it surfaces loudly instead of looping silently.
 is_ruleset_blocked() {
   local out="$1"
   case "$out" in
-    *"HTTP 405"*|*"Repository rule violations found"*|*"Waiting on required approvals"*)
+    *"Waiting on required approvals"*|*"approving review"*|*"review is required"*|*"required approval"*)
+      echo "yes"
+      return
+      ;;
+  esac
+  if [[ "$(is_transient_ruleset_block "$out")" == "yes" ]]; then
+    echo "no"
+    return
+  fi
+  case "$out" in
+    *"HTTP 405"*|*"Repository rule violations found"*)
+      echo "yes"
+      ;;
+    *) echo "no" ;;
+  esac
+}
+
+# is_transient_ruleset_block <merge-output>
+#   Emit "yes" when the merge rejection is a KNOWN-TRANSIENT repository
+#   ruleset condition -- the PR will clear on its own after another run
+#   (base moves, checks finish, threads resolve), so the merge train must
+#   skip the PR and continue the queue WITHOUT a red run or comment:
+#     * branch behind / not up to date with the base branch
+#       (strict required status checks)
+#     * required status checks still expected/pending
+#     * unresolved conversation threads
+#   Order matters: consult is_ruleset_blocked FIRST -- an approval-shaped
+#   block wins over any transient text in the same body (red, not skip).
+#   Phrases are kept SPECIFIC (no bare "status checks"): a non-ruleset
+#   failure that merely mentions "Required status checks must pass" must
+#   not be mistaken for a transient ruleset skip.
+is_transient_ruleset_block() {
+  local out="$1"
+  case "$out" in
+    *"not up to date"*|*"up to date with"*|*"is behind"*|*"behind the base"*|*"status checks have"*|*"pending status checks"*|*"expected status checks"*|*"unresolved"*|*"conversation"*|*"threads must be resolved"*)
       echo "yes"
       ;;
     *) echo "no" ;;

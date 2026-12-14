@@ -434,6 +434,15 @@ EOF
             -f commit_title="$COMMIT_TITLE" \
             -f commit_message="$COMMIT_MESSAGE" 2>&1)"; then
         # ----- Classify the merge failure --------------------------------
+        # Log the verbatim 405 body FIRST so every repository-ruleset
+        # rejection shows its true violation in the run log, whatever the
+        # classification turns out to be.
+        case "$MERGE_OUT" in
+          *"HTTP 405"*|*"Repository rule violations found"*)
+            echo "Repository rule violations (HTTP 405) for #$NUMBER; verbatim rejection body:"
+            echo "$MERGE_OUT"
+            ;;
+        esac
         if [[ "$(is_ruleset_blocked "$MERGE_OUT")" == "yes" ]]; then
           # BLOCKED: a repository rule requires approval from a required
           # reviewing team. Only a human can clear this, so retrying does
@@ -471,6 +480,17 @@ EOF
           BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
           record_summary "$NUMBER" "$TITLE" "blocked-required-review" \
             "HTTP 405 ruleset; awaiting required review (comment posted)"
+          echo "::endgroup::"
+          continue
+        fi
+        # TRANSIENT ruleset rejection: branch behind base / required status
+        # checks pending / unresolved threads. The PR clears on its own, so
+        # skip it (leave it for the next run) and CONTINUE the queue -- no
+        # red run, no comment (the verbatim body was already logged above).
+        if [[ "$(is_transient_ruleset_block "$MERGE_OUT")" == "yes" ]]; then
+          echo "PR #$NUMBER rejected by a repository rule that is transient (base/threads/checks); skipping, next run will retry."
+          record_summary "$NUMBER" "$TITLE" "transient-ruleset-skip" \
+            "HTTP 405 ruleset; transient condition (see verbatim body above), deferred"
           echo "::endgroup::"
           continue
         fi

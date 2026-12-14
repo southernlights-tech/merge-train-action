@@ -62,13 +62,20 @@ jobs:
 
 Merge failures are classified:
 
-- **Blocked** (HTTP 405, `Repository rule violations found`, `Waiting on
-  required approvals`): the train posts one deduped comment on the PR
+- **Blocked** (approval-shaped HTTP 405 ruleset rejection — `Waiting on
+  required approvals`, `approving review is required`, `required
+  approval(s)` — or any **unknown** 405/ruleset body, kept red as the
+  conservative default): the train posts one deduped comment on the PR
   explaining the ruleset block, then **continues to the next PR** so
   younger PRs still merge (a blocked attempt does not consume
   `max-merges-per-run`). If any PR was blocked, the run ends **red**
   (`::error::` annotation, exit 1). The train still retries the PR every
   cycle; set `blocked-mention` to notify a team in the comment.
+- **Transient ruleset** (HTTP 405 `Repository rule violations found` whose
+  body is branch-behind-base / not up to date, pending or expected required
+  status checks, or unresolved conversation threads): the PR is **skipped**
+  for the next run, the queue **continues**, the verbatim 405 body is
+  logged, and the run stays **green** (exit 0) — no comment.
 - **Transient** (409 head-moved, 403, 5xx, network): the current
   behaviour — a `::warning::` block, the cycle stops, and the run stays
   **green** (exit 0); the next cycle retries.
