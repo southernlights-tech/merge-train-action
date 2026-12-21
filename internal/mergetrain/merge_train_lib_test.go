@@ -197,6 +197,90 @@ func TestIsTransientRulesetBlock(t *testing.T) {
 	}
 }
 
+// ----- is_transient_merge_failure ----------------------------------------
+
+// is_transient_merge_failure is a positive allow-list: only known transient
+// HTTP/network shapes are "yes" (the run stays green and retries); anything
+// else -- including unparseable output such as "unexpected end of JSON
+// input" -- is "no" so the caller can turn the run red.
+func TestIsTransientMergeFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"409-head-moved",
+			"Head SHA was not passed to the API. (status 409)",
+			"yes"},
+		{"403-forbidden",
+			"HTTP 403: Resource not accessible by integration (status 403)",
+			"yes"},
+		{"502-bad-gateway",
+			"HTTP 502: Bad Gateway (status 502)",
+			"yes"},
+		{"dial-tcp-connection-refused",
+			"dial tcp: connection refused",
+			"yes"},
+		{"unexpected-end-of-json",
+			"unexpected end of JSON input",
+			"no"},
+		{"empty-output", "", "no"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := runLib(t, "is_transient_merge_failure", []string{c.in}, nil)
+			if got != c.want {
+				t.Errorf("is_transient_merge_failure(%q)=%q want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// ----- has_existing_bot_approval -----------------------------------------
+
+// has_existing_bot_approval must say "yes" only for a Bot APPROVED review on
+// the exact HEAD commit, so the train does not re-post its approve call every
+// cycle when a code-owner ruleset keeps REVIEW_REQUIRED. Anything else
+// (other commit, human reviewer, non-approved state, empty or malformed
+// input) is "no" and the caller falls back to approving.
+func TestHasExistingBotApproval(t *testing.T) {
+	const sha = "sha060xxx"
+	cases := []struct {
+		name    string
+		reviews string
+		headOID string
+		want    string
+	}{
+		{"bot-approved-matching-commit",
+			`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"APPROVED","commit_id":"sha060xxx"}]`,
+			sha, "yes"},
+		{"bot-approved-different-commit",
+			`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"APPROVED","commit_id":"oldsha999"}]`,
+			sha, "no"},
+		{"human-approved-matching-commit",
+			`[{"user":{"login":"alice","type":"User"},"state":"APPROVED","commit_id":"sha060xxx"}]`,
+			sha, "no"},
+		{"bot-changes-requested-matching-commit",
+			`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"CHANGES_REQUESTED","commit_id":"sha060xxx"}]`,
+			sha, "no"},
+		{"bot-dismissed-matching-commit",
+			`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"DISMISSED","commit_id":"sha060xxx"}]`,
+			sha, "no"},
+		{"empty-array", `[]`, sha, "no"},
+		{"malformed-object", `{}`, sha, "no"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := runLib(t, "has_existing_bot_approval",
+				[]string{c.reviews, c.headOID}, nil)
+			if got != c.want {
+				t.Errorf("has_existing_bot_approval(%s,%s)=%q want %q",
+					c.reviews, c.headOID, got, c.want)
+			}
+		})
+	}
+}
+
 // ----- classify_check_runs ----------------------------------------------
 
 func TestClassifyCheckRunsGreen(t *testing.T) {

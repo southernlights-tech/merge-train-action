@@ -174,6 +174,75 @@ is_transient_ruleset_block() {
   esac
 }
 
+# is_transient_merge_failure <merge-output>
+#   Positive-allowlist classifier for KNOWN-TRANSIENT merge PUT failures.
+#   Emit "yes" for the recognised transient HTTP/network shapes, else "no":
+#     * 409 (head moved)            -- "(status 409)" / "HTTP 409"
+#     * 403 (forbidden/rate-limit)  -- "(status 403)" / "HTTP 403"
+#     * any 5xx                     -- "(status 5xx)" / "HTTP 5xx"
+#     * network phrases             -- Bad Gateway, Service Unavailable,
+#                                      Gateway Timeout, connection refused,
+#                                      connection reset, dial tcp, i/o timeout
+#   Everything else is "no" -- including unparseable output such as
+#   "unexpected end of JSON input". The caller keeps the warning + break +
+#   exit 0 behaviour (the next cycle retries) ONLY for "yes"; an unclassified
+#   failure turns the run red so a merge that never happened cannot report a
+#   false-green.
+is_transient_merge_failure() {
+  local out="$1"
+  case "$out" in
+    *"(status 409)"*|*"HTTP 409"*|*"(status 403)"*|*"HTTP 403"*)
+      echo "yes"
+      return
+      ;;
+    *"Bad Gateway"*|*"Service Unavailable"*|*"Gateway Timeout"*|*"connection refused"*|*"connection reset"*|*"dial tcp"*|*"i/o timeout"*)
+      echo "yes"
+      return
+      ;;
+  esac
+  if printf '%s' "$out" | grep -Eq '(status|HTTP) 5[0-9][0-9]'; then
+    echo "yes"
+    return
+  fi
+  echo "no"
+}
+
+# has_existing_bot_approval <reviews-json-array> <head_oid>
+#   Emit "yes" when the JSON array contains at least one review with
+#   state == "APPROVED", commit_id == <head_oid> and user.type == "Bot";
+#   else "no". The merge train runs as a GitHub App installation
+#   (user.type == "Bot"), and when a code-owner ruleset keeps
+#   reviewDecision=REVIEW_REQUIRED the bot's APPROVED review on the same
+#   HEAD must not be re-posted every cycle.
+#   Fail-safe guard like classify_check_runs: if the input is not exactly
+#   one JSON array (e.g. a gh error string or the fake-gh default `{}`),
+#   emit "no" so the caller falls back to approving. A jq error or a
+#   non-integer count also yields "no".
+has_existing_bot_approval() {
+  local reviews_json="$1" head_oid="$2"
+  if ! jq -s -e 'length == 1 and (.[0] | type == "array")' <<<"$reviews_json" >/dev/null 2>&1; then
+    echo "no"
+    return
+  fi
+  local count=0
+  count="$(jq --arg sha "$head_oid" '
+      [ .[]
+        | select(.state == "APPROVED"
+                 and .commit_id == $sha
+                 and (.user.type // "") == "Bot") ]
+      | length
+    ' <<<"$reviews_json" 2>/dev/null)" || count=0
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "no"
+    return
+  fi
+  if (( count > 0 )); then
+    echo "yes"
+  else
+    echo "no"
+  fi
+}
+
 # pr_age_minutes <created_at> <now_epoch>
 #   Whole minutes between <created_at> (GitHub's ISO-8601 UTC timestamp,
 #   e.g. 2020-01-01T00:00:00Z) and <now_epoch>. A timestamp that cannot be
