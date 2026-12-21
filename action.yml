@@ -34,6 +34,10 @@ inputs:
     description: "Mention appended to the blocked-PR comment (e.g. a team handle)."
     required: false
     default: ""
+  fail-on-blocked:
+    description: "When true (default), a PR blocked by a repository rule (required review) turns the run red; when false the PR is deferred with a warning and the run stays green."
+    required: false
+    default: "true"
   dry-run:
     description: "When true, log decisions without approving, commenting, labelling or merging."
     required: false
@@ -52,5 +56,6 @@ runs:
         CI_FAILED_LABEL: ${{ inputs.ci-failed-label }}
         UPGRADE_REVIEW_LABEL: ${{ inputs.upgrade-review-label }}
         BLOCKED_MENTION: ${{ inputs.blocked-mention }}
+        FAIL_ON_BLOCKED: ${{ inputs.fail-on-blocked }}
         DRY_RUN: ${{ inputs.dry-run }}
       run: bash "${{ github.action_path }}/scripts/dependabot-merge-train.sh"

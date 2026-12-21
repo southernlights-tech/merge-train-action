@@ -19,7 +19,11 @@
 #         found     -> skip silently (a request for THIS head is already
 #                      pending; Dependabot is on it)
 #   * CHANGES_REQUESTED -> skip (human precedence)
-#   * else              -> approve + SHA-pinned squash merge via the
+#   * else              -> approve (skipped when the train's own bot
+#                         APPROVED review already exists on the current
+#                         HEAD SHA, so a code-owner ruleset keeping
+#                         reviewDecision=REVIEW_REQUIRED is not re-approved
+#                         every cycle) + SHA-pinned squash merge via the
 #                         Pulls REST PUT endpoint (gh api -X PUT
 #                         repos/.../pulls/<N>/merge) -- the SHA parameter
 #                         makes the merge fail-closed on a stale head
@@ -37,13 +41,28 @@
 #                             so younger PRs still merge (a blocked attempt
 #                             does not consume MAX_MERGES_PER_RUN). At end
 #                             of run, any blocked PR turns the run RED
-#                             (::error:: annotation + exit 1) so the
-#                             head-of-line block is visible. The train
-#                             still retries the PR every cycle.
-#                           * TRANSIENT (409 head-moved, 403, 5xx,
-#                             network): logged as a warning block and the
-#                             loop ends for this cycle; the run stays
-#                             GREEN (exit 0) and the next cycle retries.
+#                             (::error:: annotation + exit 1) when
+#                             FAIL_ON_BLOCKED is the default/any value other
+#                             than the literal false or 0 (case-sensitive).
+#                             Only the literal values false or 0 disable it:
+#                             the blocked PR (including the conservative
+#                             unknown-405 shape) still gets its deduped
+#                             comment, is deferred with a ::warning:: and
+#                             the run exits 0. The train still retries the
+#                             PR every cycle.
+#                           * TRANSIENT ruleset (405 behind base / pending
+#                             required checks / unresolved threads): skip
+#                             the PR and CONTINUE the queue.
+#                           * TRANSIENT HTTP/network (409 head-moved, 403,
+#                             5xx, gateway/connection noise): logged as a
+#                             warning block and the loop ends for this
+#                             cycle; the run stays GREEN (exit 0) and the
+#                             next cycle retries.
+#                           * UNCLASSIFIED (anything not recognised above,
+#                             e.g. "unexpected end of JSON input"): logged
+#                             as ::error::, ends the cycle, and the run is
+#                             RED (exit 1) so a merge that never happened
+#                             cannot report a false-green.
 #
 # FAILED path (after gate):
 #   * post diagnostic comment with failing-check list (one per check,
@@ -71,6 +90,12 @@
 #   UPGRADE_REVIEW_LABEL (default needs-upgrade-review),
 #   BLOCKED_MENTION (default empty) -- mention appended to the
 #     blocked-PR comment (e.g. a team handle); empty = no mention line,
+#   FAIL_ON_BLOCKED (default true) -- when true a blocked PR turns the run
+#     red (exit 1). Disabled only for the literal values false or 0
+#     (case-sensitive); any other value (including unrecognised) keeps the
+#     default red behavior. When disabled, blocked PRs (including the
+#     conservative unknown-405 shape) still get the deduped comment and the
+#     run exits 0 with a warning. Either way the PR is retried every cycle,
 #   DRY_RUN (true|1) -- when set, every mutating gh call is replaced with
 #     a [DRY_RUN] would: log line and returns 0; reads still run.
 set -euo pipefail
@@ -86,6 +111,12 @@ CI_FAILED_LABEL="${CI_FAILED_LABEL:-ci-failed}"
 UPGRADE_REVIEW_LABEL="${UPGRADE_REVIEW_LABEL:-needs-upgrade-review}"
 REPO="${REPO:?REPO must be set, e.g. owner/name}"
 BLOCKED_MENTION="${BLOCKED_MENTION:-}"
+FAIL_ON_BLOCKED="${FAIL_ON_BLOCKED:-true}"
+if [[ "$FAIL_ON_BLOCKED" == "false" || "$FAIL_ON_BLOCKED" == "0" ]]; then
+  FAIL_ON_BLOCKED_ENABLED=0
+else
+  FAIL_ON_BLOCKED_ENABLED=1
+fi
 
 DRY_RUN="${DRY_RUN:-}"
 if [[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]]; then
@@ -187,6 +218,7 @@ echo "::endgroup::"
 
 MERGES_DONE=0
 BLOCKED_COUNT=0
+UNCLASSIFIED_MERGE_FAILURES=0
 # HTML comment marker embedded in the blocked-PR comment; used to dedup so
 # the same PR never receives more than one blocked comment.
 BLOCKED_MARKER="<!-- merge-train:blocked -->"
@@ -397,14 +429,27 @@ EOF
       # not re-approved on every cycle.
       if [[ "$REVIEW" == "APPROVED" ]]; then
         echo "Already approved (#$NUMBER); skipping the approve call."
-      elif ! mutating "approve #${NUMBER}" gh pr review "$NUMBER" --repo "$REPO" \
-            --approve --body "All CI checks passed; auto-merge via merge train."; then
-        echo "::warning::approve failed for #$NUMBER; ending this cycle, next cycle will retry"
-        echo "WARNING: decision=approve pr=$NUMBER" >&2
-        echo "WARNING: action=next-cycle-will-retry" >&2
-        record_summary "$NUMBER" "$TITLE" "approve-failed" "gh pr review failed"
-        echo "::endgroup::"
-        break
+      else
+        # The train runs as a GitHub App installation (user.type == "Bot").
+        # When a code-owner ruleset keeps reviewDecision=REVIEW_REQUIRED even
+        # after the bot's APPROVED review, do not re-post the approve call on
+        # every cycle for the same HEAD. A failed fetch degrades to the old
+        # behaviour (approve).
+        REVIEWS_JSON=""
+        if ! REVIEWS_JSON="$(gh api "repos/$REPO/pulls/$NUMBER/reviews?per_page=100" --paginate | jq -s 'add // []' 2>/dev/null)"; then
+          REVIEWS_JSON="[]"
+        fi
+        if [[ "$(has_existing_bot_approval "$REVIEWS_JSON" "$HEAD_OID")" == "yes" ]]; then
+          echo "Train bot already approved #$NUMBER on $HEAD_OID; skipping the duplicate approve call."
+        elif ! mutating "approve #${NUMBER}" gh pr review "$NUMBER" --repo "$REPO" \
+              --approve --body "All CI checks passed; auto-merge via merge train."; then
+          echo "::warning::approve failed for #$NUMBER; ending this cycle, next cycle will retry"
+          echo "WARNING: decision=approve pr=$NUMBER" >&2
+          echo "WARNING: action=next-cycle-will-retry" >&2
+          record_summary "$NUMBER" "$TITLE" "approve-failed" "gh pr review failed"
+          echo "::endgroup::"
+          break
+        fi
       fi
 
       # Cap is checked again before the merge PUT -- a parallel evaluation
@@ -494,12 +539,27 @@ EOF
           echo "::endgroup::"
           continue
         fi
-        echo "::warning::merge failed for #$NUMBER (sha=$HEAD_OID); ending this cycle, next cycle will retry"
+        if [[ "$(is_transient_merge_failure "$MERGE_OUT")" == "yes" ]]; then
+          # Known-transient HTTP/network shape (409, 403, 5xx, gateway or
+          # connection noise): the next cycle retries, so the run stays green.
+          echo "::warning::merge failed for #$NUMBER (sha=$HEAD_OID); ending this cycle, next cycle will retry"
+          echo "WARNING: decision=merge pr=$NUMBER sha=$HEAD_OID" >&2
+          echo "WARNING: gh output: $MERGE_OUT" >&2
+          echo "WARNING: action=next-cycle-will-retry-after-base-stabilises" >&2
+          record_summary "$NUMBER" "$TITLE" "merge-failed" \
+            "merge PUT failed (sha=$HEAD_OID, see run log)"
+          echo "::endgroup::"
+          break
+        fi
+        # Unclassified merge failure (e.g. `unexpected end of JSON input`):
+        # we cannot prove the merge will clear on its own, so do NOT report a
+        # false-green. End this cycle and turn the run red via
+        # UNCLASSIFIED_MERGE_FAILURES below.
+        echo "::error::merge failed for #$NUMBER (sha=$HEAD_OID): unclassified failure (see gh output below); ending this cycle red"
         echo "WARNING: decision=merge pr=$NUMBER sha=$HEAD_OID" >&2
         echo "WARNING: gh output: $MERGE_OUT" >&2
-        echo "WARNING: action=next-cycle-will-retry-after-base-stabilises" >&2
-        record_summary "$NUMBER" "$TITLE" "merge-failed" \
-          "merge PUT failed (sha=$HEAD_OID, see run log)"
+        UNCLASSIFIED_MERGE_FAILURES=$((UNCLASSIFIED_MERGE_FAILURES + 1))
+        record_summary "$NUMBER" "$TITLE" "merge-error" "unclassified merge PUT failure (sha=$HEAD_OID, see run log)"
         echo "::endgroup::"
         break
       fi
@@ -526,9 +586,24 @@ SUMMARY_LINE="Merge train finished. Merged ${MERGES_DONE}/${MAX_MERGES_PER_RUN} 
 if (( BLOCKED_COUNT > 0 )); then
   SUMMARY_LINE="$SUMMARY_LINE $BLOCKED_COUNT PR(s) blocked awaiting required review."
 fi
+if (( UNCLASSIFIED_MERGE_FAILURES > 0 )); then
+  SUMMARY_LINE="$SUMMARY_LINE $UNCLASSIFIED_MERGE_FAILURES PR(s) had unclassified merge failures."
+fi
 echo "$SUMMARY_LINE"
+RED_RUN=0
 if (( BLOCKED_COUNT > 0 )); then
-  echo "::error::Merge train: $BLOCKED_COUNT PR(s) blocked by repository rules (required review); the queue was still processed and the run is red."
+  if (( FAIL_ON_BLOCKED_ENABLED )); then
+    echo "::error::Merge train: $BLOCKED_COUNT PR(s) blocked by repository rules (required review); the queue was still processed and the run is red."
+    RED_RUN=1
+  else
+    echo "::warning::Merge train: $BLOCKED_COUNT PR(s) blocked by repository rules (required review); deferred (fail-on-blocked=false)."
+  fi
+fi
+if (( UNCLASSIFIED_MERGE_FAILURES > 0 )); then
+  echo "::error::Merge train: $UNCLASSIFIED_MERGE_FAILURES PR(s) had unclassified merge failures; the run is red."
+  RED_RUN=1
+fi
+if (( RED_RUN )); then
   exit 1
 fi
 exit 0

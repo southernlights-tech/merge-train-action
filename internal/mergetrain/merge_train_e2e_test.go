@@ -519,6 +519,33 @@ func TestE2EBlockedPRContinuesQueue(t *testing.T) {
 			t.Errorf("output missing ::error:: annotation\n---\n%s\n---", out)
 		}
 	})
+
+	t.Run("fail-on-blocked=false: blocked PR deferred with warning, queue continues, run is green", func(t *testing.T) {
+		s := newE2E(t, baseResponses(`{"comments":[]}`))
+		_, rc, out := s.run("FAIL_ON_BLOCKED=false")
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0 (fail-on-blocked=false keeps the run green); output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+
+		// Queue still continues past the blocked head.
+		if c := findFirstCall(calls, "PUT", "pulls/2/merge"); c == nil {
+			t.Fatalf("younger PR #2 was not merged; log:\n%s", dumpCalls(calls))
+		}
+		// Comment still posted once on the blocked PR.
+		if got := countCommentCalls(calls, "1"); got != 1 {
+			t.Fatalf("blocked PR #1 must receive exactly one comment, got %d\nlog:\n%s", got, dumpCalls(calls))
+		}
+		// Deferred with a warning + blocked summary, no red ::error::.
+		for _, n := range []string{"::warning::", "1 PR(s) blocked awaiting required review"} {
+			if !strings.Contains(out, n) {
+				t.Errorf("output missing %q\n---\n%s\n---", n, out)
+			}
+		}
+		if strings.Contains(out, "::error::") {
+			t.Errorf("fail-on-blocked=false must not emit ::error::\n---\n%s\n---", out)
+		}
+	})
 }
 
 // escapeJSON marshals s as a JSON string literal for embedding in the
@@ -529,6 +556,152 @@ func escapeJSON(s string) string {
 		panic(err)
 	}
 	return string(b)
+}
+
+// A green PR whose reviewDecision stays REVIEW_REQUIRED (e.g. a code-owner
+// ruleset) must not have the train's own bot APPROVED review re-posted on
+// every cycle for the same HEAD. Only a Bot APPROVED review on the current
+// HEAD suppresses the approve call; a human approval or a bot approval on a
+// stale commit still triggers the approve.
+func TestE2EBotApprovalDedup(t *testing.T) {
+	responsesWithReviews := func(reviewsFixture string) string {
+		return `{
+      "pr list --repo": [
+        {"number":60,"title":"dep: bump dedup","headRefName":"dependabot/dedup","headRefOid":"sha060xxx","createdAt":"2020-01-01T00:00:00Z","labels":[],"isDraft":false}
+      ],
+      "mergeable,mergeStateStatus": {"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"REVIEW_REQUIRED"},
+      "--paginate": {"check_runs":[{"status":"completed","conclusion":"success"}]},
+      "pulls/60/reviews?per_page=100": ` + reviewsFixture + `,
+      "pulls/60/merge": {"merged":true,"sha":"sha060xxx"}
+    }`
+	}
+
+	countApproveCalls := func(calls []ghCall) int {
+		n := 0
+		for _, c := range calls {
+			if argvHasToken(c.Argv, "--approve") {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("bot approval on current HEAD suppresses duplicate approve", func(t *testing.T) {
+		s := newE2E(t, responsesWithReviews(`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"APPROVED","commit_id":"sha060xxx"}]`))
+		_, rc, out := s.run()
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0; output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countApproveCalls(calls); got != 0 {
+			t.Errorf("bot approval on current HEAD must suppress the duplicate --approve call, got %d\nlog:\n%s",
+				got, dumpCalls(calls))
+		}
+		if c := findFirstCall(calls, "PUT", "pulls/60/merge"); c == nil {
+			t.Errorf("merge PUT for pulls/60/merge missing; log:\n%s", dumpCalls(calls))
+		}
+	})
+
+	t.Run("human approval does not suppress bot approve", func(t *testing.T) {
+		s := newE2E(t, responsesWithReviews(`[{"user":{"login":"alice","type":"User"},"state":"APPROVED","commit_id":"sha060xxx"}]`))
+		_, rc, out := s.run()
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0; output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countApproveCalls(calls); got != 1 {
+			t.Errorf("human approval must not suppress the bot --approve call, got %d\nlog:\n%s",
+				got, dumpCalls(calls))
+		}
+		if c := findFirstCall(calls, "PUT", "pulls/60/merge"); c == nil {
+			t.Errorf("merge PUT for pulls/60/merge missing; log:\n%s", dumpCalls(calls))
+		}
+	})
+
+	t.Run("bot approval on stale commit still approves", func(t *testing.T) {
+		s := newE2E(t, responsesWithReviews(`[{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"APPROVED","commit_id":"oldsha999"}]`))
+		_, rc, out := s.run()
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0; output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countApproveCalls(calls); got != 1 {
+			t.Errorf("stale-commit bot approval must not suppress --approve, got %d\nlog:\n%s",
+				got, dumpCalls(calls))
+		}
+	})
+
+	t.Run("reviews fetch failure degrades to approve", func(t *testing.T) {
+		s := newE2E(t, responsesWithReviews(`{"exit":1,"stderr":"HTTP 502: Bad Gateway (status 502)","stdout":""}`))
+		_, rc, out := s.run()
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0; output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countApproveCalls(calls); got != 1 {
+			t.Errorf("reviews fetch failure must degrade to approving once, got %d\nlog:\n%s",
+				got, dumpCalls(calls))
+		}
+		if c := findFirstCall(calls, "PUT", "pulls/60/merge"); c == nil {
+			t.Errorf("merge PUT for pulls/60/merge missing; log:\n%s", dumpCalls(calls))
+		}
+	})
+
+	t.Run("multi-page reviews still detect bot approval", func(t *testing.T) {
+		s := newE2E(t, responsesWithReviews(`{"pages":[[], [{"user":{"login":"octo-sts[bot]","type":"Bot"},"state":"APPROVED","commit_id":"sha060xxx"}]]}`))
+		_, rc, out := s.run()
+		if rc != 0 {
+			t.Fatalf("script exit=%d want 0; output:\n%s", rc, out)
+		}
+		calls := readGhLog(t, s.logPath)
+		if got := countApproveCalls(calls); got != 0 {
+			t.Errorf("multi-page bot approval must suppress the duplicate --approve call, got %d\nlog:\n%s",
+				got, dumpCalls(calls))
+		}
+		if c := findFirstCall(calls, "PUT", "pulls/60/merge"); c == nil {
+			t.Errorf("merge PUT for pulls/60/merge missing; log:\n%s", dumpCalls(calls))
+		}
+	})
+}
+
+// An unclassified merge failure (here "unexpected end of JSON input") must
+// NOT end the run green: the ::error:: annotation fires, the cycle ends, the
+// run exits 1, and the PR is not recorded as merged.
+func TestE2EUnclassifiedMergeFailureIsRed(t *testing.T) {
+	responses := `{
+    "pr list --repo": [
+      {"number":61,"title":"dep: bump unclassified","headRefName":"dependabot/unclassified","headRefOid":"sha061xxx","createdAt":"2020-01-01T00:00:00Z","labels":[],"isDraft":false}
+    ],
+    "mergeable,mergeStateStatus": {"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":""},
+    "--paginate": {"check_runs":[{"status":"completed","conclusion":"success"}]},
+    "pulls/61/merge": {"exit":1,"stderr":"unexpected end of JSON input","stdout":""}
+  }`
+	s := newE2E(t, responses)
+	_, rc, out := s.run()
+	if rc != 1 {
+		t.Fatalf("script exit=%d want 1 (unclassified merge failure turns run red); output:\n%s", rc, out)
+	}
+	for _, n := range []string{"::error::", "unexpected end of JSON input"} {
+		if !strings.Contains(out, n) {
+			t.Errorf("output missing %q\n---\n%s\n---", n, out)
+		}
+	}
+	if strings.Contains(out, "Merged #61") {
+		t.Errorf("unclassified merge failure must not be recorded as merged\n---\n%s\n---", out)
+	}
+
+	// FAIL_ON_BLOCKED=false must not mask an unclassified merge failure:
+	// the run is still red (exit 1).
+	s2 := newE2E(t, responses)
+	_, rc2, out2 := s2.run("FAIL_ON_BLOCKED=false")
+	if rc2 != 1 {
+		t.Fatalf("script exit=%d want 1 with FAIL_ON_BLOCKED=false; output:\n%s", rc2, out2)
+	}
+	for _, n := range []string{"::error::", "unexpected end of JSON input"} {
+		if !strings.Contains(out2, n) {
+			t.Errorf("output missing %q with FAIL_ON_BLOCKED=false\n---\n%s\n---", n, out2)
+		}
+	}
 }
 
 // DRY_RUN=true replaces every mutating gh call with a [DRY_RUN] would
